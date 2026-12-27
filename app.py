@@ -414,7 +414,7 @@ def api(con, method, path, q, data, token):
                 raise Error("That username is taken")
         else:
             u = con.execute("SELECT * FROM users WHERE name=?", (name,)).fetchone()
-            if not u or not hmac.compare_digest(u["pw"], hash
+          if not u or not hmac.compare_digest(u["pw"], hash_pw(pw, u["salt"])):
                        raise Error("Wrong username or password", 401)
             uid = u["id"]
         new = secrets.token_urlsafe(32)
