@@ -597,4 +597,5 @@ if __name__ == "__main__":
     print("Earth is running at http://localhost:" + os.environ.get("PORT", "8000"))
     host, port = os.environ.get("EARTH_HOST", "0.0.0.0"), int(os.environ.get("PORT", 8000))
     ThreadingHTTPServer((host, port), Handler).serve_forever()
-    
+
+
