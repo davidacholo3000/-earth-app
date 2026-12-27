@@ -1,4 +1,4 @@
-   earth-app   earth-app"""Earth - a small social network. Run: python3 earth.py  ->  http://localhost:8000"""
+"""Earth - a small social network. Run: python3 earth.py  ->  http://localhost:8000"""
 import base64, hashlib, hmac, json, os, re, secrets, sqlite3, time
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
