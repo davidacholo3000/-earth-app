@@ -415,3 +415,186 @@ def api(con, method, path, q, data, token):
         else:
             u = con.execute("SELECT * FROM users WHERE name=?", (name,)).fetchone()
             if not u or not hmac.compare_digest(u["pw"], hash
+                       raise Error("Wrong username or password", 401)
+            uid = u["id"]
+        new = secrets.token_urlsafe(32)
+        con.execute("INSERT INTO sessions VALUES(?,?)", (new, uid))
+        return {"ok": True}, new
+
+    if not row:
+        raise Error("Please log in", 401)
+    me = row["id"]
+    admin = bool(ADMIN) and row["name"].lower() == ADMIN
+
+    if method == "GET" and path == "/api/me":
+        return {"name": row["name"], "admin": admin}, None
+    if method == "GET" and path == "/api/profile":
+        u = con.execute("SELECT id, name FROM users WHERE name=?", (q.get("name"),)).fetchone()
+        if not u:
+            raise Error("User not found", 404)
+        one = lambda sql, *a: con.execute(sql, a).fetchone()
+        bio = one("SELECT bio FROM bios WHERE user_id=?", u["id"])
+        return {"name": u["name"], "bio": bio[0] if bio else "",
+                "followers": one("SELECT COUNT(*) FROM follows WHERE target=?", u["id"])[0],
+                "follows": one("SELECT COUNT(*) FROM follows WHERE user_id=?", u["id"])[0],
+                "blocked": bool(one("SELECT 1 FROM blocks WHERE user_id=? AND target=?", me, u["id"]))}, None
+    if method == "GET" and path == "/api/notes":
+        return [dict(r) for r in con.execute("""SELECT u.name, n.kind, n.post_id FROM notes n JOIN users u ON u.id=n.actor
+            WHERE n.user_id=? ORDER BY n.id DESC LIMIT 50""", (me,))], None
+    if method == "GET" and path == "/api/reports":
+        if not admin:
+            raise Error("Admins only", 403)
+        return [dict(r) for r in con.execute("""SELECT p.id, p.body, u.name, COUNT(*) count FROM reports r
+            JOIN posts p ON p.id=r.post_id JOIN users u ON u.id=p.user_id GROUP BY p.id ORDER BY count DESC""")], None
+    if method == "GET" and path == "/api/posts":
+        return feed(con, me, q), None
+    if method != "POST":
+        raise Error("Not found", 404)
+
+    if path == "/api/logout":
+        con.execute("DELETE FROM sessions WHERE token=?", (token,))
+        return {"ok": True}, ""
+    pid = data.get("id")
+    def post_owner():
+        p = con.execute("SELECT user_id FROM posts WHERE id=?", (pid,)).fetchone()
+        if not p or blocked(con, me, p[0]):
+            raise Error("Post not found", 404)
+        return p[0]
+    def other_user():
+        u = con.execute("SELECT id FROM users WHERE name=?", (str(data.get("name", "")),)).fetchone()
+        if not u or u[0] == me:
+            raise Error("Not possible for that user")
+        return u[0]
+
+    if path == "/api/post":
+        limit(("post", me), 20, 600)
+        body, parent = str(data.get("body", "")).strip(), data.get("parent")
+        image = data.get("image")
+        if len(body) > 280 or not (body or image):
+            raise Error("Write something (280 characters at most) or add a photo")
+        if image:
+            try:
+                image = base64.b64decode(str(image).removeprefix("data:image/jpeg;base64,"), validate=True)
+            except ValueError:
+                raise Error("Bad photo")
+            if not image.startswith(b"\xff\xd8\xff") or len(image) > 300_000:
+                raise Error("Photo must be a JPEG under 300 KB")
+        if parent is not None:
+            pid = parent
+            owner = post_owner()
+        new = con.execute("INSERT INTO posts(user_id,body,parent) VALUES(?,?,?)", (me, body, parent)).lastrowid
+        if image:
+            con.execute("INSERT INTO images VALUES(?,?)", (new, image))
+        if parent is not None:
+            notify(con, owner, me, "replied to you", new)
+    elif path in ("/api/like", "/api/repost"):
+        owner = post_owner()
+        toggle(con, path[5:] + "s", "post_id", me, pid)
+        notify(con, owner, me, "liked your post" if path == "/api/like" else "reposted you", pid)
+    elif path == "/api/follow":
+        other = other_user()
+        if blocked(con, me, other):
+            raise Error("Not possible for that user")
+        toggle(con, "follows", "target", me, other)
+        notify(con, other, me, "followed you")
+    elif path == "/api/block":
+        other = other_user()
+        toggle(con, "blocks", "target", me, other)
+        con.execute("DELETE FROM follows WHERE (user_id=? AND target=?) OR (user_id=? AND target=?)", (me, other, other, me))
+    elif path == "/api/report":
+        post_owner()
+        con.execute("INSERT OR IGNORE INTO reports VALUES(?,?)", (me, pid))
+    elif path == "/api/bio":
+        bio = str(data.get("bio", "")).strip()
+        if len(bio) > 160:
+            raise Error("Bio is 160 characters at most")
+        con.execute("INSERT OR REPLACE INTO bios VALUES(?,?)", (me, bio))
+    elif path == "/api/delete":
+        p = con.execute("SELECT user_id FROM posts WHERE id=?", (pid,)).fetchone()
+        if not p or (p[0] != me and not admin):
+            raise Error("Not your post", 403)
+        remove_post(con, pid)
+    elif path == "/api/delete-account":
+        u = con.execute("SELECT * FROM users WHERE id=?", (me,)).fetchone()
+        limit(("delete", me), 5, 600)
+        if not hmac.compare_digest(u["pw"], hash_pw(str(data.get("password", "")), u["salt"])):
+            raise Error("Wrong password", 403)
+        for p in con.execute("SELECT id FROM posts WHERE user_id=?", (me,)).fetchall():
+            remove_post(con, p[0])
+        for t in ("follows", "blocks"):
+            con.execute(f"DELETE FROM {t} WHERE user_id=? OR target=?", (me, me))
+        con.execute("DELETE FROM notes WHERE user_id=? OR actor=?", (me, me))
+        for t in ("likes", "reposts", "reports", "bios", "sessions"):
+            con.execute(f"DELETE FROM {t} WHERE user_id=?", (me,))
+        con.execute("DELETE FROM users WHERE id=?", (me,))
+        return {"ok": True}, ""
+    else:
+        raise Error("Not found", 404)
+    return {"ok": True}, None
+
+class Handler(BaseHTTPRequestHandler):
+    timeout = 30
+
+    def send(self, code, body, ctype="application/json", cookie=None):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if cookie is not None:
+            age = 0 if cookie == "" else 2592000
+            self.send_header("Set-Cookie", f"s={cookie}; HttpOnly; SameSite=Strict; Path=/; Max-Age={age}" + ("; Secure" if HTTPS else ""))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def handle_request(self, method):
+        url = urlparse(self.path)
+        if method == "GET" and url.path == "/":
+            return self.send(200, PAGE.encode(), "text/html")
+        image = re.fullmatch(r"/img/(\d{1,12})", url.path)
+        if method == "GET" and image:
+            cookie = SimpleCookie(self.headers.get("Cookie", "")).get("s")
+            con = db()
+            row = con.execute("""SELECT data FROM images WHERE post_id=? AND EXISTS(SELECT 1 FROM sessions WHERE token=?)""",
+                              (image[1], cookie.value if cookie else "")).fetchone()
+            con.close()
+            return self.send(200, row[0], "image/jpeg") if row else self.send(404, b"{}")
+        try:
+            data = {}
+            if method == "POST":
+                if self.headers.get("Content-Type") != "application/json":
+                    raise Error("JSON only", 415)
+                size = int(self.headers.get("Content-Length", 0))
+                if not 0 <= size <= 450_000:
+                    raise Error("Request too large", 413)
+                data = json.loads(self.rfile.read(size) or b"{}")
+                if not isinstance(data, dict) or not isinstance(data.get("id", 0), int) \
+                   or not isinstance(data.get("parent"), (int, type(None))):
+                    raise Error("Bad request")
+            cookie = SimpleCookie(self.headers.get("Cookie", "")).get("s")
+            q = {k: v[0] for k, v in parse_qs(url.query).items()}
+            con = db()
+            try:
+                with con:
+                    result, new = api(con, method, url.path, q, data, cookie.value if cookie else "")
+            finally:
+                con.close()
+            self.send(200, json.dumps(result).encode(), cookie=new)
+        except Error as e:
+            self.send(e.code, json.dumps({"error": e.msg}).encode())
+        except (ValueError, OverflowError):
+            self.send(400, b'{"error":"Bad request"}')
+
+    def do_GET(self):
+        self.handle_request("GET")
+
+    def do_POST(self):
+        self.handle_request("POST")
+
+with db() as c:
+    c.executescript(SCHEMA)
+
+if __name__ == "__main__":
+    print("Earth is running at http://localhost:" + os.environ.get("PORT", "8000"))
+    host, port = os.environ.get("EARTH_HOST", "0.0.0.0"), int(os.environ.get("PORT", 8000))
+    ThreadingHTTPServer((host, port), Handler).serve_forever()
+    
